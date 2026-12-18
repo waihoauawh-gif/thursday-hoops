@@ -1,4 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  signInAnonymously,
+  onAuthStateChanged
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  onSnapshot
+} from 'firebase/firestore';
 import {
   Calendar,
   Users,
@@ -25,8 +37,28 @@ import {
   HelpCircle,
   RotateCcw,
   UserPlus,
-  ShieldCheck
+  ShieldCheck,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  Share2
 } from 'lucide-react';
+
+// ============================================================================
+// 雲端同步服務初始化 (Vercel / GitHub 專用配置)
+// ============================================================================
+const firebaseConfig = {
+  apiKey: "AIzaSyDlas4EIPfhb1dcr9Jh8Dajb2i5o3KSR5s",
+  authDomain: "thurday-basketball-ac25b.firebaseapp.com",
+  projectId: "thurday-basketball-ac25b",
+  storageBucket: "thurday-basketball-ac25b.firebasestorage.app",
+  messagingSenderId: "1011777090943",
+  appId: "1:1011777090943:web:1039820bf60e8cc641d64a",
+  measurementId: "G-1BRRM8S491"
+};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
 
 // ============================================================================
 // 工具函式：日期處理與預設資料
@@ -220,54 +252,21 @@ function calculateSessionStats(session) {
   };
 }
 
-// LocalStorage Keys
-const STORAGE_KEYS = {
-  SESSIONS: 'thursday_hoops_sessions_v3',
-  ROSTER: 'thursday_hoops_roster_v3',
-  ADMIN_PIN: 'thursday_hoops_admin_pin_v1'
-};
-
 // ============================================================================
 // 主應用程式組件 (App)
 // ============================================================================
 
 export default function App() {
-  // 1. 場次與波友名單 State (從 localStorage 讀取)
-  const [sessions, setSessions] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEYS.SESSIONS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.error('讀取場次紀錄失敗:', e);
-    }
-    return createInitialSessions();
-  });
+  // 1. 雲端連線與驗證狀態
+  const [user, setUser] = useState(null);
+  const [syncStatus, setSyncStatus] = useState('connecting'); // 'connecting' | 'synced' | 'saving' | 'error'
 
-  const [roster, setRoster] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEYS.ROSTER);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch (e) {
-      console.error('讀取波友名單失敗:', e);
-    }
-    return DEFAULT_ROSTER;
-  });
+  // 2. 場次、波友名單與管理員密碼 State (由雲端即時同步)
+  const [sessions, setSessions] = useState(() => createInitialSessions());
+  const [roster, setRoster] = useState(() => DEFAULT_ROSTER);
+  const [adminPin, setAdminPin] = useState('1234');
 
-  const [adminPin, setAdminPin] = useState(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEYS.ADMIN_PIN) || '1234';
-    } catch {
-      return '1234';
-    }
-  });
-
-  // 2. 權限與 UI 狀態 (預設為預覽模式 isAdmin = false)
+  // 3. 權限與 UI 狀態 (預設為預覽模式 isAdmin = false)
   const [isAdmin, setIsAdmin] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState(() => sessions[0]?.id || '');
   const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard' | 'stats' | 'roster' | 'history'
@@ -296,30 +295,118 @@ export default function App() {
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState(null);
   const [toastMessage, setToastMessage] = useState('');
 
-  // 自動儲存至 localStorage
+  // 雲端匿名登入驗證 (必須在任何雲端讀取前完成)
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(sessions));
-    } catch (e) {
-      console.error('儲存場次失敗:', e);
-    }
-  }, [sessions]);
+    const initAuth = async () => {
+      try {
+        await signInAnonymously(auth);
+      } catch (err) {
+        console.error('雲端驗證失敗:', err);
+        setSyncStatus('error');
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
 
+  // 監聽雲端即時資料更新 (所有裝置自動同步)
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.ROSTER, JSON.stringify(roster));
-    } catch (e) {
-      console.error('儲存波友名單失敗:', e);
-    }
-  }, [roster]);
+    if (!user) return;
+    setSyncStatus('connecting');
+    const stateDocRef = doc(db, 'thursday_hoops', 'main_data');
 
-  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      stateDocRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+            setSessions(data.sessions);
+          }
+          if (Array.isArray(data.roster)) {
+            setRoster(data.roster);
+          }
+          if (typeof data.adminPin === 'string' && data.adminPin.length >= 4) {
+            setAdminPin(data.adminPin);
+          }
+          setSyncStatus('synced');
+        } else {
+          // 首次使用時自動寫入預設示範資料到雲端
+          const initialSessions = createInitialSessions();
+          setDoc(stateDocRef, {
+            sessions: initialSessions,
+            roster: DEFAULT_ROSTER,
+            adminPin: '1234',
+            updatedAt: Date.now()
+          })
+            .then(() => setSyncStatus('synced'))
+            .catch((err) => {
+              console.error('初始化雲端資料失敗:', err);
+              setSyncStatus('error');
+            });
+        }
+      },
+      (err) => {
+        console.error('雲端即時同步監聽失敗:', err);
+        setSyncStatus('error');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // 寫入變更至雲端資料庫
+  const saveToCloud = async (patch) => {
+    if (!user) return;
+    setSyncStatus('saving');
     try {
-      localStorage.setItem(STORAGE_KEYS.ADMIN_PIN, adminPin);
-    } catch (e) {
-      console.error('儲存管理員密碼失敗:', e);
+      const stateDocRef = doc(db, 'thursday_hoops', 'main_data');
+      await setDoc(
+        stateDocRef,
+        {
+          ...patch,
+          updatedAt: Date.now(),
+          updatedBy: user.uid
+        },
+        { merge: true }
+      );
+      setSyncStatus('synced');
+    } catch (err) {
+      console.error('寫入雲端失敗:', err);
+      setSyncStatus('error');
+      showToast('雲端同步失敗，請檢查網絡連線');
     }
-  }, [adminPin]);
+  };
+
+  // 一鍵複製分享連結俾隊友
+  const handleCopyShareLink = async () => {
+    const shareUrl = window.location.href;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        showToast('已複製連結！貼去波友群組即可同步睇最新數據 🏀');
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+        showToast('已複製連結！貼去波友群組即可同步睇最新數據 🏀');
+      } catch {
+        showToast('請直接複製瀏覽器網址列分享俾隊友');
+      }
+      document.body.removeChild(textarea);
+    }
+  };
 
   // 確保 activeSessionId 永遠有效
   const activeSession = useMemo(() => {
@@ -537,11 +624,12 @@ export default function App() {
       return;
     }
     setAdminPin(cleaned);
+    saveToCloud({ adminPin: cleaned });
     setShowChangePinModal(false);
     setNewPinInput('');
     setConfirmPinInput('');
     setChangePinError('');
-    showToast('管理員密碼已更新 🔐');
+    showToast('管理員密碼已同步更新至雲端 🔐');
   };
 
   // ============================================================================
@@ -550,9 +638,9 @@ export default function App() {
 
   const updateActiveSession = (patch) => {
     if (!isAdmin || !activeSession) return;
-    setSessions(prev =>
-      prev.map(s => (s.id === activeSession.id ? { ...s, ...patch } : s))
-    );
+    const nextSessions = sessions.map(s => (s.id === activeSession.id ? { ...s, ...patch } : s));
+    setSessions(nextSessions);
+    saveToCloud({ sessions: nextSessions });
   };
 
   const handleCreateNextThursday = () => {
@@ -583,7 +671,9 @@ export default function App() {
       }))
     };
 
-    setSessions(prev => [newSession, ...prev]);
+    const nextSessions = [newSession, ...sessions];
+    setSessions(nextSessions);
+    saveToCloud({ sessions: nextSessions });
     setActiveSessionId(newSession.id);
     setActiveTab('dashboard');
     setFilterStatus('all');
@@ -599,6 +689,7 @@ export default function App() {
     }
     const remaining = sessions.filter(s => s.id !== sessionId);
     setSessions(remaining);
+    saveToCloud({ sessions: remaining });
     if (activeSessionId === sessionId) {
       setActiveSessionId(remaining[0]?.id || '');
     }
@@ -694,14 +785,18 @@ export default function App() {
       showToast(`${trimmed} 已經喺常規波友庫入面`);
       return;
     }
-    setRoster(prev => [...prev, { id: 'r_' + Date.now(), name: trimmed, position: newRosterPos }]);
+    const nextRoster = [...roster, { id: 'r_' + Date.now(), name: trimmed, position: newRosterPos }];
+    setRoster(nextRoster);
+    saveToCloud({ roster: nextRoster });
     setNewRosterName('');
     showToast(`已新增常規波友：${trimmed}`);
   };
 
   const handleRemoveRosterPlayer = (rosterId) => {
     if (!isAdmin) return;
-    setRoster(prev => prev.filter(r => r.id !== rosterId));
+    const nextRoster = roster.filter(r => r.id !== rosterId);
+    setRoster(nextRoster);
+    saveToCloud({ roster: nextRoster });
     showToast('已從常規波友庫移除');
   };
 
@@ -711,8 +806,9 @@ export default function App() {
     setSessions(freshSessions);
     setRoster(DEFAULT_ROSTER);
     setActiveSessionId(freshSessions[0].id);
+    saveToCloud({ sessions: freshSessions, roster: DEFAULT_ROSTER });
     setConfirmResetModal(false);
-    showToast('已重置為預設示範資料');
+    showToast('已重置雲端資料為預設示範資料');
   };
 
   // ============================================================================
@@ -753,14 +849,34 @@ export default function App() {
                     預覽模式（唯讀）
                   </span>
                 )}
+
+                {/* 雲端即時同步狀態指示燈 */}
+                {syncStatus === 'synced' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                    <Cloud className="w-3 h-3" />
+                    雲端已同步
+                  </span>
+                )}
+                {(syncStatus === 'connecting' || syncStatus === 'saving') && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    {syncStatus === 'saving' ? '同步中...' : '連線中...'}
+                  </span>
+                )}
+                {syncStatus === 'error' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                    <CloudOff className="w-3 h-3" />
+                    同步異常
+                  </span>
+                )}
               </div>
               <p className="text-[11px] sm:text-xs text-slate-400 truncate">
-                {isAdmin ? '即時出席率・放飛機統計・夾場費紀錄' : '即時出席率・放飛機統計'}
+                {isAdmin ? '雲端即時同步・出席率・放飛機統計・夾場費' : '雲端即時同步・出席率・放飛機統計'}
               </p>
             </div>
           </div>
 
-          {/* 右側控制：累積數據 + 管理員登入/登出按鈕 */}
+          {/* 右側控制：累積數據 + 分享連結 + 管理員登入/登出按鈕 */}
           <div className="flex items-center gap-2 shrink-0">
             <div className="hidden md:flex items-center gap-2">
               <button
@@ -789,6 +905,14 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <button
+              onClick={handleCopyShareLink}
+              className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 transition-all"
+              title="複製連結分享俾隊友"
+            >
+              <Share2 className="w-4 h-4" />
+            </button>
 
             {isAdmin ? (
               <div className="flex items-center gap-1.5">
@@ -1849,6 +1973,16 @@ export default function App() {
                 })}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* 底部雲端連線資訊 */}
+        {user && (
+          <div className="pt-2 pb-4 text-center text-[11px] text-slate-500 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+            <span>雲端即時同步已啟用（跨裝置自動更新）</span>
+            <span className="font-mono text-[10px] text-slate-600 break-all">
+              連線 ID: {user.uid}
+            </span>
           </div>
         )}
       </main>
